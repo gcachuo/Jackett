@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text;
 using System.Threading.Tasks;
 using Jackett.Common.Indexers.Definitions;
 using Jackett.Common.Models;
@@ -17,6 +18,11 @@ namespace Jackett.Test.Common.Indexers
     {
         private const string TokenLatino = "TOKENLATINO";
         private const string TokenCastellano = "TOKENCASTELLANO";
+        private const string TokenVoe = "TOKENVOE";
+        private const string TokenVoe2 = "TOKENVOE2";
+        private const string TokenVoeFail = "TOKENVOEFAIL";
+        private const string VoeUrlOk = "https://voe.sx/e/abc123def456";
+        private const string VoeUrlOk2 = "https://voe.sx/e/bcd234efg567";
         private const string StreamtapeB64Latino = "aHR0cHM6Ly9zdHJlYW10YXBlLmNvbS9lL2FiYzEyMw=="; // https://streamtape.com/e/abc123
         private const string StreamtapeB64Castellano = "aHR0cHM6Ly9zdHJlYW10YXBlLmNvbS9lL2RlZjQ1Ng=="; // https://streamtape.com/e/def456
 
@@ -70,6 +76,58 @@ namespace Jackett.Test.Common.Indexers
   data-url='//api.cinehdplus.org/ir/player.php?h=" + TokenLatino + @"'>LAT</button>
 </body></html>";
 
+        private const string EpisodeVoeHtml = @"
+<html><body>
+<button class='player-tab' data-type='server' data-domain='voe' data-lang='Español Latino'
+  data-url='//api.cinehdplus.org/ir/player.php?h=" + TokenVoe + @"'>VOE</button>
+<button class='player-tab' data-type='server' data-domain='streamtape' data-lang='Español Latino'
+  data-url='//api.cinehdplus.org/ir/player.php?h=" + TokenLatino + @"'>LAT</button>
+</body></html>";
+
+        private const string EpisodeVoeOnlyHtml = @"
+<html><body>
+<button class='player-tab' data-type='server' data-domain='voe' data-lang='Español Latino'
+  data-url='//api.cinehdplus.org/ir/player.php?h=" + TokenVoe + @"'>VOE</button>
+</body></html>";
+
+        private const string EpisodeVoeAfterStreamtapesHtml = @"
+<html><body>
+<button class='player-tab' data-type='server' data-domain='streamtape' data-lang='Español Latino'
+  data-url='//api.cinehdplus.org/ir/player.php?h=" + TokenLatino + @"'>LAT</button>
+<button class='player-tab' data-type='server' data-domain='streamtape' data-lang='Español España'
+  data-url='//api.cinehdplus.org/ir/player.php?h=" + TokenCastellano + @"'>ESP</button>
+<button class='player-tab' data-type='server' data-domain='voe' data-lang='Español Latino'
+  data-url='//api.cinehdplus.org/ir/player.php?h=" + TokenVoe + @"'>VOE</button>
+</body></html>";
+
+        private const string EpisodeTwoVoeHtml = @"
+<html><body>
+<button class='player-tab' data-type='server' data-domain='voe' data-lang='Español Latino'
+  data-url='//api.cinehdplus.org/ir/player.php?h=" + TokenVoe + @"'>VOE1</button>
+<button class='player-tab' data-type='server' data-domain='voe' data-lang='Español Latino'
+  data-url='//api.cinehdplus.org/ir/player.php?h=" + TokenVoe2 + @"'>VOE2</button>
+<button class='player-tab' data-type='server' data-domain='streamtape' data-lang='Español Latino'
+  data-url='//api.cinehdplus.org/ir/player.php?h=" + TokenLatino + @"'>LAT</button>
+</body></html>";
+
+        private const string EpisodeVoeFailsHtml = @"
+<html><body>
+<button class='player-tab' data-type='server' data-domain='voe' data-lang='Español Latino'
+  data-url='//api.cinehdplus.org/ir/player.php?h=" + TokenVoeFail + @"'>VOE</button>
+<button class='player-tab' data-type='server' data-domain='streamtape' data-lang='Español Latino'
+  data-url='//api.cinehdplus.org/ir/player.php?h=" + TokenLatino + @"'>LAT</button>
+</body></html>";
+
+        private const string MovieVoeHtml = @"
+<html><head>
+<meta property='og:title' content='Ver Garfield (2004) Online HD'>
+</head><body>
+<button class='player-tab' data-type='server' data-domain='voe' data-lang='Español Latino'
+  data-url='//api.cinehdplus.org/ir/player.php?h=" + TokenVoe + @"'>VOE</button>
+<button class='player-tab' data-type='server' data-domain='streamtape' data-lang='Español Latino'
+  data-url='//api.cinehdplus.org/ir/player.php?h=" + TokenLatino + @"'>LAT</button>
+</body></html>";
+
         private class RoutingWebClient : TestWebClient
         {
             private readonly Func<WebRequest, WebResult> _router;
@@ -100,6 +158,8 @@ namespace Jackett.Test.Common.Indexers
             Status = HttpStatusCode.Redirect,
             RedirectingTo = location
         };
+
+        private static string B64(string text) => Convert.ToBase64String(Encoding.UTF8.GetBytes(text));
 
         private static string LinkPage(string base64) =>
             $"<html><body><script>let hash='x', link = '{base64}';</script></body></html>";
@@ -151,6 +211,29 @@ namespace Jackett.Test.Common.Indexers
                 return Html(MovieHtml);
             return ChainOr(request, TokenLatino, LinkPage(StreamtapeB64Latino))
                    ?? ChainOr(request, TokenCastellano, LinkPage(StreamtapeB64Castellano));
+        }
+
+        private static Func<WebRequest, WebResult> MirrorRouter(
+            string episodeHtml, string movieHtml, params (string Token, string Response)[] chains)
+        {
+            return request =>
+            {
+                var url = request.Url;
+                if (url.StartsWith("https://cinehdplus.org/search/"))
+                    return Html(SearchHtml);
+                if (url == "https://cinehdplus.org/series-tv-284368/garfield/")
+                    return Html(SeriesHtml);
+                if (url == "https://cinehdplus.org/episodio-284370/garfield-1x1/")
+                    return Html(episodeHtml);
+                if (url == "https://cinehdplus.org/episodio-284371/garfield-1x10/")
+                    return Html(Episode10Html);
+                if (url == "https://cinehdplus.org/pelicula-156370/garfield/")
+                    return Html(movieHtml);
+                var result = chains.Select(c => ChainOr(request, c.Token, c.Response))
+                                   .FirstOrDefault(r => r != null);
+                return result ?? ChainOr(request, TokenLatino, LinkPage(StreamtapeB64Latino))
+                              ?? ChainOr(request, TokenCastellano, LinkPage(StreamtapeB64Castellano));
+            };
         }
 
         private static (CineHDPlus Indexer, RoutingWebClient Client) CreateIndexer(
@@ -360,6 +443,132 @@ namespace Jackett.Test.Common.Indexers
 
             Assert.That(releases, Is.Empty);
             Assert.That(client.Requests.Count, Is.LessThanOrEqualTo(30)); // bounded by MaxResolveRequests
+        }
+
+        private static List<ReleaseInfo> TvReleases(CineHDPlus indexer) =>
+            ReleasesFor(indexer, new TorznabQuery
+            {
+                QueryType = "tvsearch",
+                SearchTerm = "Garfield",
+                Season = 1,
+                Episode = "1"
+            });
+
+        [Test]
+        public void TvSearch_VoeMirror_EmitsVoeFirstWithTag()
+        {
+            var (indexer, _) = CreateIndexer(MirrorRouter(
+                EpisodeVoeHtml, MovieHtml, (TokenVoe, LinkPage(B64(VoeUrlOk)))));
+
+            var releases = TvReleases(indexer);
+
+            Assert.That(releases, Has.Count.EqualTo(2),
+                string.Join(" | ", releases.Select(r => r.Title + " => " + r.MagnetUri)));
+            Assert.That(releases[0].MagnetUri.Host, Is.EqualTo("voe.sx"));
+            Assert.That(releases[0].Title, Does.EndWith("VOE-CineHDPlus"));
+            Assert.That(releases[0].Title, Does.Contain("Latino"));
+            Assert.That(releases[1].MagnetUri.Host, Is.EqualTo("streamtape.com"));
+            Assert.That(releases[1].Title, Does.EndWith("STREAMTAPE-CineHDPlus"));
+        }
+
+        [Test]
+        public void TvSearch_VoeAfterTwoStreamtapes_IsNotExcluded()
+        {
+            var (indexer, _) = CreateIndexer(MirrorRouter(
+                EpisodeVoeAfterStreamtapesHtml, MovieHtml, (TokenVoe, LinkPage(B64(VoeUrlOk)))));
+
+            var releases = TvReleases(indexer);
+
+            Assert.That(releases, Has.Count.EqualTo(2));
+            Assert.That(releases[0].MagnetUri.Host, Is.EqualTo("voe.sx"));
+            Assert.That(releases[1].MagnetUri.Host, Is.EqualTo("streamtape.com"));
+            Assert.That(releases.Any(r => r.Title.EndsWith("VOE-CineHDPlus")), Is.True);
+        }
+
+        [Test]
+        public void TvSearch_TwoVoeMirrors_RespectsTotalMirrorLimit()
+        {
+            var (indexer, _) = CreateIndexer(MirrorRouter(
+                EpisodeTwoVoeHtml, MovieHtml,
+                (TokenVoe, LinkPage(B64(VoeUrlOk))),
+                (TokenVoe2, LinkPage(B64(VoeUrlOk2)))));
+
+            var releases = TvReleases(indexer);
+
+            Assert.That(releases, Has.Count.EqualTo(2));
+            Assert.That(releases.All(r => r.MagnetUri.Host == "voe.sx"), Is.True);
+            Assert.That(releases.All(r => r.Title.EndsWith("VOE-CineHDPlus")), Is.True);
+        }
+
+        [Test]
+        public void TvSearch_VoeResolutionFailure_KeepsStreamtape()
+        {
+            var (indexer, _) = CreateIndexer(MirrorRouter(
+                EpisodeVoeFailsHtml, MovieHtml, (TokenVoeFail, "<html></html>")));
+
+            var releases = TvReleases(indexer);
+
+            Assert.That(releases, Has.Count.EqualTo(1));
+            Assert.That(releases[0].MagnetUri.Host, Is.EqualTo("streamtape.com"));
+        }
+
+        [Test]
+        public void MovieSearch_VoeMirror_EmitsVoeFirst()
+        {
+            var (indexer, _) = CreateIndexer(MirrorRouter(
+                EpisodeHtml, MovieVoeHtml, (TokenVoe, LinkPage(B64(VoeUrlOk)))));
+
+            var releases = ReleasesFor(indexer, new TorznabQuery
+            {
+                QueryType = "search",
+                SearchTerm = "Garfield 2004"
+            });
+
+            Assert.That(releases, Has.Count.EqualTo(2));
+            Assert.That(releases[0].MagnetUri.Host, Is.EqualTo("voe.sx"));
+            Assert.That(releases[0].Title, Does.EndWith("VOE-CineHDPlus"));
+            Assert.That(releases[1].Title, Does.EndWith("STREAMTAPE-CineHDPlus"));
+        }
+
+        [TestCase("https://voe.sx/e/abc123def456")]
+        [TestCase("https://voe.sx:443/e/abc123def456/")]
+        public void TvSearch_VoeFinalValid_IsEmitted(string final)
+        {
+            var (indexer, _) = CreateIndexer(MirrorRouter(
+                EpisodeVoeOnlyHtml, MovieHtml, (TokenVoe, LinkPage(B64(final)))));
+
+            var releases = TvReleases(indexer);
+
+            Assert.That(releases, Has.Count.EqualTo(1));
+            Assert.That(releases[0].MagnetUri.Host, Is.EqualTo("voe.sx"));
+            Assert.That(releases[0].Title, Does.EndWith("VOE-CineHDPlus"));
+        }
+
+        [TestCase("http://voe.sx/e/abc123def456")]
+        [TestCase("https://user:pw@voe.sx/e/abc123def456")]
+        [TestCase("https://voe.sx:8443/e/abc123def456")]
+        [TestCase("https://voe.sx/e/abc123def456?x=1")]
+        [TestCase("https://voe.sx/e/abc123def456#frag")]
+        [TestCase("https://voe.sx.evil/e/abc123def456")]
+        [TestCase("https://juliaeachsomeone.com/e/abc123def456")]
+        [TestCase("https://voe.sx/e/abc123def45")]
+        [TestCase("https://voe.sx/e/ABC123DEF456")]
+        [TestCase("https://voe.sx/v/abc123def456")]
+        [TestCase("https://127.0.0.1/e/abc123def456")]
+        public void TvSearch_VoeFinalInvalid_IsSkipped(string final)
+        {
+            var (indexer, client) = CreateIndexer(MirrorRouter(
+                EpisodeVoeOnlyHtml, MovieHtml, (TokenVoe, LinkPage(B64(final)))));
+
+            var releases = TvReleases(indexer);
+
+            Assert.That(releases, Is.Empty,
+                string.Join(" | ", releases.Select(r => r.MagnetUri.AbsoluteUri)));
+            // The decoded host is rejected locally; it must never be fetched.
+            Assert.That(client.Requests.All(r =>
+                r.Url.StartsWith("https://api.cinehdplus.org/") ||
+                r.Url.StartsWith("https://fotise.com/") ||
+                r.Url.StartsWith("https://cinehdplus.org/")), Is.True);
         }
     }
 }

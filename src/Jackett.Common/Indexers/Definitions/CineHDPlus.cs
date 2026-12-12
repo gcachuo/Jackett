@@ -27,7 +27,7 @@ namespace Jackett.Common.Indexers.Definitions
     {
         public override string Id => "cinehdplus";
         public override string Name => "CineHDPlus";
-        public override string Description => "CineHDPlus is a PUBLIC tracker for Latino/Castilian series and movies. Resolves the multi-hop link anonymizer and emits only Streamtape mirrors.";
+        public override string Description => "CineHDPlus is a PUBLIC tracker for Latino/Castilian series and movies. Resolves the multi-hop link anonymizer and emits Streamtape and VOE mirrors.";
         public override string SiteLink { get; protected set; } = "https://cinehdplus.org/";
         public override string Language => "es-419";
         public override string Type => "public";
@@ -43,6 +43,50 @@ namespace Jackett.Common.Indexers.Definitions
         private static readonly Regex _LinkVarRegex = new Regex(@"\blink\s*=\s*'([A-Za-z0-9+/=]{16,})'", RegexOptions.Compiled);
         private static readonly Regex _HParamRegex = new Regex(@"[?&]h=([^&]+)", RegexOptions.Compiled);
         private static readonly Regex _OgYearRegex = new Regex(@"\((19|20)\d{2}\)", RegexOptions.Compiled);
+
+        // Spec declarativa por familia de hoster: el valor de data-domain del
+        // sitio se mapea a la spec; los hosts finales son configurables por env
+        // (los dominios rotan) con defaults = dominios observados. La forma de
+        // URL (path/strict) es intrinseca del hoster y vive en la spec.
+        private sealed record HosterSpec
+        {
+            public string Domain { get; }
+            public string Tag { get; }
+            public IReadOnlyCollection<string> Hosts { get; }
+            public Regex PathRegex { get; }
+            public bool Strict { get; }
+
+            public HosterSpec(string domain, string tag, string envVar, string defaultHosts,
+                              Regex pathRegex = null, bool strict = false)
+            {
+                Domain = domain;
+                Tag = tag;
+                PathRegex = pathRegex;
+                Strict = strict;
+                var csv = Environment.GetEnvironmentVariable(envVar);
+                Hosts = new HashSet<string>(
+                    (string.IsNullOrWhiteSpace(csv) ? defaultHosts : csv)
+                        .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
+                    StringComparer.OrdinalIgnoreCase);
+            }
+
+            public bool IsMatch(Uri uri) =>
+                uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase) &&
+                Hosts.Contains(uri.Host) &&
+                string.IsNullOrEmpty(uri.UserInfo) &&
+                (uri.IsDefaultPort || uri.Port == 443) &&
+                (!Strict ||
+                 (string.IsNullOrEmpty(uri.Query) && string.IsNullOrEmpty(uri.Fragment))) &&
+                (PathRegex == null || PathRegex.IsMatch(uri.AbsolutePath));
+        }
+
+        private static readonly HosterSpec[] _Hosters =
+        {
+            new HosterSpec("voe", "VOE", "CINEHDPLUS_VOE_HOSTS", "voe.sx",
+                           new Regex(@"^/e/[a-z0-9]{12}/?$", RegexOptions.Compiled), strict: true),
+            new HosterSpec("streamtape", "STREAMTAPE", "CINEHDPLUS_STREAMTAPE_HOSTS",
+                           "streamtape.com")
+        };
 
         private record SearchCard(string Url, string Title, bool IsMovie);
 
@@ -205,7 +249,7 @@ namespace Jackett.Common.Indexers.Definitions
             if (year == null)
                 return releases;
             releases.AddRange(await ResolvePageMirrorsAsync(doc, card.Url, card.Url,
-                link => $"{card.Title} ({year}) HD{link} STREAMTAPE-CineHDPlus",
+                (lang, hoster) => $"{card.Title} ({year}) HD{lang} {hoster}-CineHDPlus",
                 TorznabCatType.Movies.ID));
             return releases;
         }
@@ -259,17 +303,22 @@ namespace Jackett.Common.Indexers.Definitions
                 var epDoc = new HtmlParser().ParseDocument(epResult.ContentString);
                 var seasonEp = $"S{season.Value:D2}E{episode:D2}";
                 releases.AddRange(await ResolvePageMirrorsAsync(epDoc, card.Url, episodeUrl.AbsoluteUri,
-                    lang => $"{card.Title} ({year}) {seasonEp} HD{lang} STREAMTAPE-CineHDPlus",
+                    (lang, hoster) => $"{card.Title} ({year}) {seasonEp} HD{lang} {hoster}-CineHDPlus",
                     TorznabCatType.TV.ID));
             }
             return releases;
         }
 
         private async Task<List<ReleaseInfo>> ResolvePageMirrorsAsync(IDocument doc, string detailsUrl,
-            string referer, Func<string, string> titleBuilder, int categoryId)
+            string referer, Func<string, string, string> titleBuilder, int categoryId)
         {
-            var buttons = doc.QuerySelectorAll("button[data-type='server'][data-domain='streamtape'][data-url]")
+            var buttons = doc.QuerySelectorAll("button[data-type='server'][data-domain][data-url]")
+                             .Select(b => new { Button = b, Priority = MirrorPriority(b.GetAttribute("data-domain")) })
+                             .Where(x => x.Priority != null &&
+                                         _HParamRegex.IsMatch(x.Button.GetAttribute("data-url") ?? string.Empty))
+                             .OrderBy(x => x.Priority.Value)
                              .Take(MaxParallelMirrors)
+                             .Select(x => x.Button)
                              .ToList();
             var semaphore = new SemaphoreSlim(MaxParallelMirrors);
             var tasks = buttons.Select(async button =>
@@ -285,7 +334,7 @@ namespace Jackett.Common.Indexers.Definitions
                         return null;
                     return new ReleaseInfo
                     {
-                        Title = titleBuilder(langTag),
+                        Title = titleBuilder(langTag, HosterTag(new Uri(final))),
                         // Link left null: the torznab feed proxies Link to /dl/; MagnetUri emits the raw hoster URL.
                         Details = new Uri(detailsUrl),
                         Guid = new Uri(final),
@@ -312,6 +361,16 @@ namespace Jackett.Common.Indexers.Definitions
             var results = await Task.WhenAll(tasks);
             return results.Where(r => r != null).ToList();
         }
+
+        private static int? MirrorPriority(string domain)
+        {
+            var idx = Array.FindIndex(_Hosters,
+                h => h.Domain.Equals(domain ?? string.Empty, StringComparison.OrdinalIgnoreCase));
+            return idx < 0 ? (int?)null : idx;
+        }
+
+        private static string HosterTag(Uri uri) =>
+            _Hosters.FirstOrDefault(h => h.IsMatch(uri))?.Tag ?? "HOSTER";
 
         private static string MapLanguage(string dataLang)
         {
@@ -437,18 +496,13 @@ namespace Jackett.Common.Indexers.Definitions
             {
                 return null;
             }
-            if (!Uri.TryCreate(decoded, UriKind.Absolute, out var uri) || !IsStreamtapeUri(uri))
+            if (!Uri.TryCreate(decoded, UriKind.Absolute, out var uri) ||
+                !_Hosters.Any(h => h.IsMatch(uri)))
             {
-                logger.Debug($"{Name} anonymizer resolved to non-Streamtape host {decoded}");
+                logger.Debug($"{Name} anonymizer resolved to unsupported hoster");
                 return null;
             }
             return uri.AbsoluteUri;
         }
-
-        private static bool IsStreamtapeUri(Uri uri) =>
-            uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase) &&
-            uri.Host.Equals("streamtape.com", StringComparison.OrdinalIgnoreCase) &&
-            string.IsNullOrEmpty(uri.UserInfo) &&
-            (uri.IsDefaultPort || uri.Port == 443);
     }
 }
