@@ -140,18 +140,18 @@ namespace Jackett.Common.Indexers.Definitions
 
                     var postsToFetch = posts.Take(MaxPostsPerSearch).ToList();
                     using var semaphore = new SemaphoreSlim(3);
-                    var gateLinksByPost = new System.Collections.Concurrent.ConcurrentDictionary<string, List<(string GateUrl, string Hoster)>>();
+                    var postDataByPost = new System.Collections.Concurrent.ConcurrentDictionary<string, PostData>();
                     await Task.WhenAll(postsToFetch.Select(async p =>
                     {
                         await semaphore.WaitAsync();
                         try
                         {
-                            gateLinksByPost[p.Link] = await GetGateLinksAsync(p.Link, parser);
+                            postDataByPost[p.Link] = await GetPostDataAsync(p.Link, parser);
                         }
                         catch (Exception ex)
                         {
                             logger.Debug($"{Name}: failed to fetch post {p.Link}: {ex.Message}");
-                            gateLinksByPost[p.Link] = new List<(string, string)>();
+                            postDataByPost[p.Link] = new PostData(null, new List<(string GateUrl, string Hoster)>());
                         }
                         finally
                         {
@@ -175,11 +175,22 @@ namespace Jackett.Common.Indexers.Definitions
                             continue;
                         }
 
+                        if (!postDataByPost.TryGetValue(p.Link, out var postData))
+                        {
+                            continue;
+                        }
+
+                        var releaseTitle = string.IsNullOrWhiteSpace(postData.Title) ? p.Title : postData.Title;
+                        if (isSearch && !searchTerms.Any(term => TitleMatches(term, releaseTitle)))
+                        {
+                            continue;
+                        }
+
                         var isMovie = p.Type.IndexOf("película", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                       p.Type.IndexOf("pelicula", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                       p.Link.Contains("pelicula");
                         var category = isMovie ? TorznabCatType.MoviesHD.ID : TorznabCatType.TVAnime.ID;
-                        var gates = gateLinksByPost.TryGetValue(p.Link, out var g) ? g : new List<(string, string)>();
+                        var gates = postData.Gates;
 
                         foreach (var (gateUrl, hoster) in gates)
                         {
@@ -189,7 +200,7 @@ namespace Jackett.Common.Indexers.Definitions
                                 Guid = gate,
                                 Details = new Uri(p.Link),
                                 MagnetUri = gate,
-                                Title = $"{p.Title.Replace(' ', '.')}.1080p.Latino.{hoster}-MundoToon",
+                                Title = $"{releaseTitle.Replace(' ', '.')}.1080p.Latino.{hoster}-MundoToon",
                                 Category = new List<int> { category },
                                 Poster = !string.IsNullOrWhiteSpace(p.Poster) ? new Uri(p.Poster) : null,
                                 Size = 1.Gigabytes(),
@@ -212,20 +223,25 @@ namespace Jackett.Common.Indexers.Definitions
             return releases;
         }
 
+        private sealed record PostData(string Title, List<(string GateUrl, string Hoster)> Gates);
+
         /// <summary>
-        /// Fetch a post page, follow the "ver enlaces" button to the todopaste
-        /// paste and extract the /go/ gate links with their hoster labels.
+        /// Fetch a post page, extract its full hero heading, follow the "ver
+        /// enlaces" button to the todopaste paste and extract the /go/ gate
+        /// links with their hoster labels.
         /// </summary>
-        private async Task<List<(string GateUrl, string Hoster)>> GetGateLinksAsync(string postUrl, HtmlParser parser)
+        private async Task<PostData> GetPostDataAsync(string postUrl, HtmlParser parser)
         {
             var result = new List<(string, string)>();
             var response = await RequestWithCookiesAndRetryAsync(postUrl, referer: SiteLink);
             using var dom = await parser.ParseDocumentAsync(response.ContentString);
 
+            var title = Regex.Replace(dom.QuerySelector("h1.koyomi-hero-title")?.TextContent ?? "", @"\s+", " ").Trim();
+
             var pasteUrl = dom.QuerySelector("a.imgb_pub[href*='todopaste.com']")?.GetAttribute("href");
             if (string.IsNullOrWhiteSpace(pasteUrl))
             {
-                return result;
+                return new PostData(title, result);
             }
 
             var pasteResponse = await RequestWithCookiesAndRetryAsync(pasteUrl, referer: postUrl);
@@ -249,7 +265,7 @@ namespace Jackett.Common.Indexers.Definitions
                 result.Add((href, hoster));
             }
 
-            return result;
+            return new PostData(title, result);
         }
 
         private static bool TitleMatches(string query, string title)
