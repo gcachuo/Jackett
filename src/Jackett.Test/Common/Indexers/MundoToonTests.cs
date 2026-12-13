@@ -375,5 +375,44 @@ namespace Jackett.Test.Common.Indexers
             Assert.That(b.MagnetUri.ToString(), Is.EqualTo("https://todopaste.com/go/BBB"));
             Assert.That(client.UnexpectedRequests, Is.Empty);
         }
+
+        [Test]
+        public void PreFiltersNonMatchingCardsBeforeFetchingDetailAndStopsPagination()
+        {
+            const string unrelatedUrl = "https://mundotoon.com/unrelated-show/";
+            var (indexer, client) = CreateIndexer(Router(
+                Listing(
+                    (unrelatedUrl, "Totally Different Show", "Serie"),
+                    (PostUrl, CardTitle, "Serie")),
+                new Dictionary<string, string>
+                {
+                    [PostUrl] = Detail(FullHeading),
+                    [PasteUrl] = Paste(("MEGA1", "Mega"))
+                }));
+
+            var releases = ReleasesFor(indexer, TvQuery("Winnie the Pooh"));
+
+            Assert.That(releases, Has.Count.EqualTo(1));
+            Assert.That(client.Requests.Any(r => r.Url == unrelatedUrl), Is.False);
+            Assert.That(client.Requests.Any(r => r.Url.Contains("/page/")), Is.False);
+        }
+
+        [Test]
+        public void StopsOnNon200ListingPage()
+        {
+            var (indexer, client) = CreateIndexer(req =>
+            {
+                if (req.Url.Contains("/page/2/"))
+                    return new WebResult { Status = HttpStatusCode.NotFound, ContentString = Listing((PostUrl, CardTitle, "Serie")) };
+                if (req.Url.Contains("/page/3/"))
+                    throw new InvalidOperationException("Should not request page 3 after 404");
+                return Html(Listing());
+            });
+
+            var releases = ReleasesFor(indexer, TvQuery("Winnie the Pooh"));
+
+            Assert.That(releases, Is.Empty);
+            Assert.That(client.Requests.Any(r => r.Url.Contains("/page/3/")), Is.False);
+        }
     }
 }

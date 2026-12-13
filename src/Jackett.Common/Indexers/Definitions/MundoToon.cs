@@ -118,6 +118,10 @@ namespace Jackett.Common.Indexers.Definitions
                     }
 
                     var response = await RequestWithCookiesAndRetryAsync(url, referer: SiteLink);
+                    if (response.Status != System.Net.HttpStatusCode.OK)
+                    {
+                        break;
+                    }
                     using var dom = await parser.ParseDocumentAsync(response.ContentString);
 
                     var posts = dom.QuerySelectorAll("article.article-loop, article")
@@ -138,7 +142,15 @@ namespace Jackett.Common.Indexers.Definitions
                         break;
                     }
 
-                    var postsToFetch = posts.Take(MaxPostsPerSearch).ToList();
+                    var postsToFetch = posts
+                        .Where(p => !isSearch || searchTerms.Any(t => TitleMatches(t, p.Title)))
+                        .Where(p => seenPosts.Add(p.Link))
+                        .Take(MaxPostsPerSearch)
+                        .ToList();
+                    if (postsToFetch.Count == 0)
+                    {
+                        continue;
+                    }
                     using var semaphore = new SemaphoreSlim(3);
                     var postDataByPost = new System.Collections.Concurrent.ConcurrentDictionary<string, PostData>();
                     await Task.WhenAll(postsToFetch.Select(async p =>
@@ -161,20 +173,6 @@ namespace Jackett.Common.Indexers.Definitions
 
                     foreach (var p in postsToFetch)
                     {
-                        if (!seenPosts.Add(p.Link))
-                        {
-                            continue;
-                        }
-
-                        if (isSearch && !searchTerms.Any(term => TitleMatches(term, p.Title)))
-                        {
-                            // The site's search leaks unrelated posts even as the only
-                            // hit, so ranking can't be trusted; the title must match the
-                            // query or one of its variants (TMDB es-MX title, first
-                            // words) on its own.
-                            continue;
-                        }
-
                         if (!postDataByPost.TryGetValue(p.Link, out var postData))
                         {
                             continue;
@@ -211,6 +209,11 @@ namespace Jackett.Common.Indexers.Definitions
                                 PublishDate = DateTime.Today
                             });
                         }
+                    }
+
+                    if (releases.Any())
+                    {
+                        break;
                     }
                 }
 

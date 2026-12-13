@@ -118,6 +118,10 @@ namespace Jackett.Common.Indexers.Definitions
                     }
 
                     var response = await RequestWithCookiesAndRetryAsync(url, referer: SiteLink);
+                    if (response.Status != System.Net.HttpStatusCode.OK)
+                    {
+                        break;
+                    }
                     using var dom = await parser.ParseDocumentAsync(response.ContentString);
 
                     // Restrict selector strictly to main to avoid capturing sidebar popular items
@@ -138,7 +142,15 @@ namespace Jackett.Common.Indexers.Definitions
                         break;
                     }
 
-                    var postsToFetch = posts.Take(MaxPostsPerSearch).ToList();
+                    var postsToFetch = posts
+                        .Where(p => !isSearch || searchTerms.Any(t => TitleMatches(t, p.Title)))
+                        .Where(p => seenPosts.Add(p.Link))
+                        .Take(MaxPostsPerSearch)
+                        .ToList();
+                    if (postsToFetch.Count == 0)
+                    {
+                        continue;
+                    }
                     using var semaphore = new SemaphoreSlim(3);
                     var postLinks = new System.Collections.Concurrent.ConcurrentDictionary<string, (bool IsMovie, List<(string Url, string Hoster)> Links)>();
 
@@ -162,16 +174,6 @@ namespace Jackett.Common.Indexers.Definitions
 
                     foreach (var p in postsToFetch)
                     {
-                        if (!seenPosts.Add(p.Link))
-                        {
-                            continue;
-                        }
-
-                        if (isSearch && !searchTerms.Any(t => TitleMatches(t, p.Title)))
-                        {
-                            continue;
-                        }
-
                         var (isMovie, links) = postLinks.TryGetValue(p.Link, out var fetched)
                             ? fetched
                             : (false, new List<(string, string)>());
@@ -197,6 +199,11 @@ namespace Jackett.Common.Indexers.Definitions
                                 PublishDate = DateTime.Today
                             });
                         }
+                    }
+
+                    if (releases.Any())
+                    {
+                        break;
                     }
                 }
 
